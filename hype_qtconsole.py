@@ -1,9 +1,12 @@
 r"""
 IDA Pro 9.4+ plugin that opens a dockable Qt widget hosting a rich Jupyter qtconsole,
-connected to an already-running Jupyter kernel (e.g. one started by HYPE) via a fixed connection file.
+connected to the Jupyter kernel that HYPE (hype.py) runs in this IDA process.
 
-This does NOT start a kernel. It only opens a *client* view onto a kernel that is already listening on the ports described in the connection file
-(the same file you would otherwise hand to `jupyter console --existing`).
+This does NOT start a kernel. It only opens a *client* view onto the kernel, the same as `jupyter console --existing <file>` does.
+It never connects to a kernel in another IDA, since your commands would then change the wrong IDB.
+
+input(), %debug and pdb do not work in this console: they wait on IDA's main thread, that this window also needs to show the prompt.
+Use an external client (jupyter console --existing <file>) for those.
 
 Requires (in IDA's bundled Python / site-packages):
 pip install --upgrade qtconsole jupyter_client
@@ -14,7 +17,7 @@ Edit > Plugins > HYPE Qt Console (default hotkey: Ctrl-Alt-J)
 
 from __future__ import annotations
 
-__version__ = "2026-11-11 00:59:02"
+__version__ = "2026-12-22 22:13:03"
 __author__ = "Harding"
 __description__ = __doc__
 __copyright__ = "Copyright 2026"
@@ -26,7 +29,9 @@ __status__ = "Development"
 __url__ = "https://github.com/Harding-Stardust/hype"
 
 import os as _os
-from typing import Optional
+import sys as _sys
+import threading as _threading
+from typing import Any, Optional
 
 try:
     import community_base  # https://github.com/Harding-Stardust/community_base
@@ -60,35 +65,37 @@ except ImportError as arg_import_error:  # pragma: no cover - environment depend
 # --------------------------------------------------------------------------
 _G_USE_DARK_STYLE: bool = True # Set to False to use qtconsole's default light theme instead.
 
-g_connection_file: str = _os.path.join(community_base.ida_user_dir(), "hype_jupyter_connection.json")
+def _own_kernel_app() -> Any:
+    """
+    The kernel that hype.py runs in this IDA process.
 
-def _resolve_connection_file() -> str:
+    Asks ipykernel in this process and does not look for connection files: the default file can belong to another IDA.
+    Raises RuntimeError, with a text for the user, if there is no running kernel.
     """
-    Prefer the PID-specific connection file for this IDA process, if the
-    kernel had to fall back to a non-default port (e.g. because another IDA
-    process already held the default port). Otherwise fall back to the
-    default connection file.
-    """
-    l_pid_variant: str = _os.path.join(community_base.ida_user_dir(), f"hype_jupyter_connection_{_os.getpid()}.json")
-    if _os.path.isfile(l_pid_variant):
-        return l_pid_variant
-    return g_connection_file
+    l_module: Any = _sys.modules.get("ipykernel.kernelapp") # hype.py imports it, so no kernel is running if it is missing
+    l_app: Any = l_module.IPKernelApp.instance() if l_module is not None and l_module.IPKernelApp.initialized() else None
+    l_state: Optional[str] = getattr(l_app, "_hype_state", None) # Set by hype.py
+    if l_state == "running":
+        return l_app
+    if any(l_thread.name == "ida-jupyter-kernel" for l_thread in _threading.enumerate()): # Also true before the IPKernelApp is created
+        raise RuntimeError("The kernel is still starting, try again in a few seconds")
+    raise RuntimeError("HYPE has no running kernel in this IDA. Start it with Edit --> Plugins --> HYPE (hype.py must be installed) and then open this console again")
 
 # --------------------------------------------------------------------------
 # Console widget
 # --------------------------------------------------------------------------
 
 class JupyterConsoleForm(community_base._ida_kernwin.PluginForm):
-    """Dockable IDA form hosting a RichJupyterWidget connected to a
-    pre-existing remote kernel described by a Jupyter connection file."""
+    """Dockable IDA form hosting a RichJupyterWidget connected to the kernel in this IDA process."""
 
-    def __init__(self, arg_connection_file_path: str) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.connection_file_path: str = arg_connection_file_path  # placeholder; re-resolved in _connect_kernel()
+        self.connection_file_path: str = "" # Set in _connect_kernel()
+        self.kernel_app: Any = None # The IPKernelApp we are connected to, a restarted kernel is a new one
         self.kernel_manager: Optional[QtKernelManager] = None
         self.kernel_client: Optional[QtKernelClient] = None
         self.jupyter_widget: Optional[RichJupyterWidget] = None
-        self.parent_widget = None
+        self.parent_widget: Any = None # None == the form is not open
 
     def OnCreate(self, arg_form: community_base._ida_kernwin.TWidget) -> None:
         """Called by IDA once the underlying TWidget has been created."""
@@ -97,11 +104,14 @@ class JupyterConsoleForm(community_base._ida_kernwin.PluginForm):
         self._build_ui()
 
     def _build_ui(self) -> None:
-        """Build the layout and attempt to connect to the kernel."""
-        l_layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
-        l_layout.setContentsMargins(0, 0, 0, 0)
-        if self.parent_widget is not None:
+        """Build the layout and attempt to connect to the kernel. Can be called again to replace what is shown."""
+        l_layout: Any = self.parent_widget.layout()
+        if l_layout is None:
+            l_layout = QtWidgets.QVBoxLayout()
+            l_layout.setContentsMargins(0, 0, 0, 0)
             self.parent_widget.setLayout(l_layout)
+        while l_layout.count(): # The old console or error text
+            l_layout.takeAt(0).widget().deleteLater()
 
         if RichJupyterWidget is None:
             l_message: str = f"qtconsole is not installed in IDA's Python environment. Import error: {_G_QTCONSOLE_IMPORT_ERROR} Install it with: pip install --upgrade qtconsole jupyter_client"
@@ -114,7 +124,7 @@ class JupyterConsoleForm(community_base._ida_kernwin.PluginForm):
             self._connect_kernel()
         except Exception as arg_connect_error:  # noqa: BLE001 - surfaced to user
             community_base.log_print(f"Failed to connect to kernel: {arg_connect_error}", arg_type="ERROR")
-            l_error_label: QtWidgets.QLabel = QtWidgets.QLabel(f"Failed to connect to kernel at '{self.connection_file_path}': {arg_connect_error}"); l_error_label.setWordWrap(True); l_layout.addWidget(l_error_label)
+            l_error_label: QtWidgets.QLabel = QtWidgets.QLabel(f"Failed to connect to the kernel: {arg_connect_error}"); l_error_label.setWordWrap(True); l_layout.addWidget(l_error_label)
             return
 
         self.jupyter_widget = RichJupyterWidget()
@@ -122,8 +132,27 @@ class JupyterConsoleForm(community_base._ida_kernwin.PluginForm):
             self._apply_dark_style(self.jupyter_widget)
         self.jupyter_widget.kernel_manager = self.kernel_manager
         self.jupyter_widget.kernel_client = self.kernel_client
+        self.jupyter_widget.custom_interrupt = True # We did not start the kernel, so the kernel manager raises RuntimeError on Ctrl+C
+        self.jupyter_widget.custom_interrupt_requested.connect(self._on_interrupt_requested)
         l_layout.addWidget(self.jupyter_widget)
         community_base.log_print(f"Loaded HYPE Qt Console version: {__version__} by {__author__}. This version was released {community_base._time_since(__version__)}", arg_type="INFO")
+
+    @staticmethod
+    def _on_interrupt_requested() -> None:
+        """Ctrl+C in the console while a cell is running."""
+        community_base.log_print('The kernel can not be interrupted from here. Copy "abort.ida" to the clipboard to stop a script that uses community_base', arg_type="WARNING")
+
+    def reconnect_if_needed(self) -> None:
+        """Try again if the last attempt failed, and connect to the new kernel if it has been restarted."""
+        if self.jupyter_widget is not None:
+            try:
+                if _own_kernel_app() is self.kernel_app:
+                    return
+            except RuntimeError as arg_kernel_error:
+                community_base.log_print(f"{arg_kernel_error}", arg_type="WARNING")
+                return # Keep the old console, the user may want to read it
+        self._disconnect()
+        self._build_ui()
 
     @staticmethod
     def _apply_dark_style(arg_widget: RichJupyterWidget) -> None:
@@ -139,16 +168,17 @@ class JupyterConsoleForm(community_base._ida_kernwin.PluginForm):
     def _connect_kernel(self) -> None:
         """Load the connection file and start client channels.
 
-        The connection file is resolved fresh on every call (rather than
-        once at plugin load time), so multiple console windows opened later
-        still resolve to whichever kernel is actually running right now.
+        The kernel is looked up on every call (rather than once at plugin
+        load time), so we get the one that is running right now.
 
         Raises:
+            RuntimeError: if there is no running kernel in this IDA.
             FileNotFoundError: if the connection file does not exist.
             Exception: any error raised by qtconsole/jupyter_client while
                 loading the connection file or starting channels.
         """
-        self.connection_file_path = _resolve_connection_file()
+        l_kernel_app: Any = _own_kernel_app()
+        self.connection_file_path = str(l_kernel_app.abs_connection_file)
 
         if not _os.path.isfile(self.connection_file_path):
             raise FileNotFoundError(f"Connection file not found: {self.connection_file_path}")
@@ -161,7 +191,9 @@ class JupyterConsoleForm(community_base._ida_kernwin.PluginForm):
 
         l_kernel_client: QtKernelClient = l_kernel_manager.client()
         l_kernel_client.start_channels()
+        l_kernel_client.allow_stdin = False # input() would hang IDA: the cell waits on the main thread, that this window needs to show the prompt
 
+        self.kernel_app = l_kernel_app
         self.kernel_manager = l_kernel_manager
         self.kernel_client = l_kernel_client
 
@@ -169,11 +201,17 @@ class JupyterConsoleForm(community_base._ida_kernwin.PluginForm):
         """Called by IDA when the form is closed; tear down channels."""
         del arg_form # Not used but needed in prototype
         community_base.log_print("Closing Jupyter console form", arg_type="DEBUG")
+        self._disconnect()
+        self.parent_widget = None
+
+    def _disconnect(self) -> None:
+        """Stop the channels to the kernel and forget the console widget."""
         if self.kernel_client is not None:
             try:
                 self.kernel_client.stop_channels()
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 community_base.log_print("Error stopping kernel client channels", arg_type="ERROR")
+        self.kernel_app = None
         self.kernel_manager = None
         self.kernel_client = None
         self.jupyter_widget = None
@@ -189,7 +227,8 @@ class JupyterConsolePlugmod(community_base._ida_idaapi.plugmod_t):
         del arg_user_argument # Not used but needed in prototype
 
         if self.form is None:
-            self.form = JupyterConsoleForm(g_connection_file)
+            self.form = JupyterConsoleForm()
+        l_was_open: bool = self.form.parent_widget is not None
         self.form.Show(
             "HYPE Qt Console",
             options=(
@@ -199,6 +238,7 @@ class JupyterConsolePlugmod(community_base._ida_idaapi.plugmod_t):
                 | community_base._ida_kernwin.PluginForm.WOPN_PERSIST
             ),
         )
+        if l_was_open: self.form.reconnect_if_needed() # Else OnCreate() has just connected
         # Show() alone brings the tab/dock into view but does not guarantee
         # keyboard focus lands in the console; explicitly focus the widget
         # (or its input area, if qtconsole exposes one) so pressing the

@@ -20,26 +20,38 @@ IDA's built-in Python console is fine for one-liners but has no real tab complet
 - `hype.py` starts an `ipykernel` on a background thread with fixed, predictable ports, and writes a standard Jupyter connection file so any Jupyter client can attach.
 - IDA's API is only safe to call from IDA's *main* thread. The kernel's networking (zmq, message dispatch, heartbeat) has to stay on its own thread. `MainThreadKernel` bridges this: every cell you execute is transparently hopped over to IDA's main thread via `community_base.idaapi_execute_sync()`, run there, and the result is hopped back so there is no manual wrapping needed in your own code.
 - Because of this, long-running cells block IDA's UI for their duration, exactly like any other synchronous IDA script would.
-- `hype_qtconsole.py` never starts a kernel itself. It just loads a connection file and opens a `qtconsole` client against whatever kernel `hype.py` already has running, the same thing `jupyter console --existing <file>` does, but docked inside IDA.
+- `hype_qtconsole.py` never starts a kernel itself. It opens a `qtconsole` client against the kernel that `hype.py` runs in the same IDA process, the same thing `jupyter console --existing <file>` does, but docked inside IDA. It never connects to a kernel in another IDA.
 
 ### Port handling
 
-HYPE tries a fixed default port block first (`17001`–`17005`: shell/iopub/stdin/hb/control) so the common single-IDA-instance case always lands on the same, predictable ports. If that block is already taken (most likely by another IDA process also running HYPE) it then searches upward in steps of 1000 until it finds a free block, and writes a PID-suffixed connection file (`hype_jupyter_connection_<pid>.json`) instead of the default one. `hype_qtconsole.py` resolves this automatically: it looks for the PID-specific file for the current IDA process first and falls back to the default file. This is so you can have multiple IDA processes running at the same time and still connect to each of the Jupyter kernels.
+HYPE tries a fixed default port block first (`17001`–`17005`: shell/iopub/stdin/hb/control) so the common single-IDA-instance case always lands on the same, predictable ports. If that block is already taken (most likely by another IDA process also running HYPE) it then searches upward in steps of 1000 until it finds a free block, and writes a PID-suffixed connection file (`hype_jupyter_connection_<pid>.json`) instead of the default one. `hype_qtconsole.py` always uses the kernel in its own IDA process, whatever port it got. This is so you can have multiple IDA processes running at the same time and still connect to each of the Jupyter kernels.
 
 ### Authentication
 
-The kernel session is HMAC-authenticated by default using a random key generated per kernel start and stored in the connection file, same as any standard Jupyter kernel.
+The kernel session is HMAC-authenticated by default using a random key that is generated every time IDA starts and stored in the connection file, same as any standard Jupyter kernel. Everyone who can read that file can run code in your IDA, so keep it private.
 
-If you have your setup in a LAN that no one else can reach, you can turn off the authentication with just setting `g_use_auth = False` in `hype.py`
+You can turn off the authentication by setting `g_use_auth = False` in `hype.py`, but only when the kernel listens on 127.0.0.1. It is always on when the kernel can be reached from the network.
+
+### Connecting from another host
+
+By default the kernel only listens on 127.0.0.1. To reach it from another host, change one of these in `hype.py`:
+
+| Setting | What it does |
+|---|---|
+| `g_bind_to_lan = True` | Listens on the address that the host name resolves to |
+| `g_bind_ip_override = "192.168.1.10"` | Listens on exactly that IPv4 address. `"0.0.0.0"` is all addresses, the connection file then says 127.0.0.1 and you have to change `ip` in the copy you use on the other host |
+
+Copy the connection file to the other host and use it there.
+
+The traffic is encrypted (CurveZMQ) when the kernel listens on anything other than 127.0.0.1, since the key above only stops others from running code and not from reading the output. That needs a new `ipykernel` in IDA (7.3.0 is tested) and a new `jupyter_client` on the other host (8.9.1 is tested). If `ipykernel` is too old you get a warning in the log and the traffic is NOT encrypted. `g_use_encryption` in `hype.py` can turn it on or off.
 
 ### rc files
 
-On startup (and on demand), HYPE loads:
+HYPE loads `hyperc.py` from your IDA user directory (found by `community_base.ida_user_dir()`) when the kernel starts, and again every time you open a new IDB in the same IDA.
 
-1. A global `hyperc.py` next to your IDA user directory (Found by `community_base.ida_user_dir()`).
-2. A local, per-IDB `hyperc.py` sitting next to the currently open database (if one is open).
+A `hyperc.py` next to the IDB is NOT loaded, on purpose: it comes from wherever the IDB came from and could be malicious. If you want different settings for different IDBs, look at `community_base.input_file.idb_path` in the global `hyperc.py`. For the same reason, HYPE does not add the current directory to `sys.path`.
 
-Both are `exec()`'d directly into the kernel's own namespace, so anything they define or import is immediately available in every cell you type afterwards — handy for auto-importing `community_base`, project-specific helpers, etc. Call `hype_reload_rc_files()` from inside the console at any time to re-run both without restarting IDA (useful while you're actively editing your rc file).
+The file is `exec()`'d directly into the kernel's own namespace, so anything it defines or imports is immediately available in every cell you type afterwards — handy for auto-importing `community_base`, project-specific helpers, etc. Call `hype_reload_rc_files()` from inside the console at any time to re-run it without restarting IDA (useful while you're actively editing your rc file).
 
 ## Requirements
 
@@ -84,8 +96,14 @@ With `hype_qtconsole.py` installed, open **Edit → Plugins → HYPE Qt Console*
 
 The docked console uses qtconsole's built-in dark theme by default but it is easy to turn off by settings `_G_USE_DARK_STYLE = False` at the top of `hype_qtconsole.py`.
 
+### If the kernel has stopped
+
+A client can shut down the kernel (e.g. "Shut down kernel" in Jupyter). Choose **Edit → Plugins → HYPE** to start it again. The programs that IDA has started, e.g. the one you are debugging, are not affected.
+
 ## Notes
 
+- `input()`, `%debug` and `pdb` work from an external client, but IDA is frozen until you answer. HYPE gives up after 120 seconds (`g_input_timeout` in `hype.py`), or when you copy `abort.ida` to the clipboard.
+- `input()`, `%debug` and `pdb` do not work in the docked console, you get a `StdinNotImplementedError`. The cell and the console window use the same thread, so IDA would hang.
 - Every code you run (from any client) executes on IDA's main thread and will block IDA's UI while it runs, same as `idc.exec()`/`idaapi.execute_sync`. This is unavoidable given IDA's threading model; it's not a bug in HYPE.
 - Both plugins use the `PLUGIN_MULTI` model (one instance per open database), matching IDA 9.x's multi-database plugin architecture.
 

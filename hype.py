@@ -14,15 +14,16 @@ pip install --upgrade ipykernel
 Long-running code will block IDA's UI for their duration while they run on the main thread, exactly like any other synchronous IDA script.
 
 By default the kernel only listens on 127.0.0.1. Set g_bind_to_lan = True (or g_bind_ip_override) to make it reachable from other hosts.
+The traffic is then encrypted (see g_use_encryption), so the client needs a jupyter_client that supports CurveZMQ.
 
 At startup, hyperc.py in the IDA user dir (community_base.ida_user_dir()) is executed in the kernel's namespace. A hyperc.py next to an IDB is
 deliberately NOT executed - it comes from wherever the IDB came from. If you want per-IDB setup, do it from the global hyperc.py
-(e.g. by looking at community_base.input_file.idb_path).
+(e.g. by looking at community_base.input_file.idb_path), it is executed again every time a new IDB is opened in the same IDA.
 """
 
 from __future__ import annotations
 
-__version__ = "2026-11-11 00:59:02"
+__version__ = "2026-12-22 22:13:03"
 __author__ = "Harding"
 __description__ = __doc__
 __copyright__ = "Copyright 2026"
@@ -44,6 +45,7 @@ import asyncio
 import inspect
 import threading
 import socket
+import time
 import traceback
 import secrets
 from contextlib import contextmanager
@@ -78,7 +80,12 @@ g_rc_filename: str = "hyperc.py"
 
 # Network exposure. Default is loopback only.
 g_bind_to_lan: bool = False  # True = bind to the address gethostbyname(gethostname()) resolves to
-g_bind_ip_override: Optional[str] = None  # Set to a specific address (e.g. "192.168.1.10") to bind exactly there. Wins over g_bind_to_lan
+g_bind_ip_override: Optional[str] = None  # Set to a specific IPv4 address (e.g. "192.168.1.10") to bind exactly there. "0.0.0.0" = all. Wins over g_bind_to_lan
+g_use_encryption: Optional[bool] = None  # None = encrypt when binding to anything other than loopback. True = always, False = never (everyone on the network can then read all output)
+
+# input(), pdb and getpass() wait for the client on IDA's main thread, so IDA is frozen until the answer comes. Give up after this many seconds
+# (the client may be gone). 0 = wait forever, "abort.ida" in the clipboard still works.
+g_input_timeout: int = 120
 
 # ipykernel replaces sys.stdout/stderr/displayhook/excepthook and sys.modules["__main__"] for the whole process during initialize().
 # When True, IDA's originals are put back right after initialize() and the kernel's versions are only swapped in while a kernel
@@ -90,6 +97,10 @@ g_port_search_max_attempts: int = 20
 g_port_span: int = 5  # shell, iopub, stdin, hb, control
 
 g_connection_file_basename: str = "hype_jupyter_connection"
+
+# The keys are new for every IDA process but the same if the kernel is restarted, so clients that are still open can continue
+g_session_key: bytes = secrets.token_hex(32).encode()
+g_encryption_keys: dict[str, bytes] = {}  # Set by _get_encryption_keys() when they are needed
 
 # These are resolved at kernel startup time in _run_kernel(), since which port block (and therefore which connection file)
 # we end up on depends on whether another HYPE instance is already running in another IDA process.
@@ -109,9 +120,14 @@ def _resolve_bind_ip() -> str:
 
     Loopback unless the user explicitly opted in to network exposure with g_bind_ip_override or g_bind_to_lan (see the Config section above).
     gethostbyname(hostname) can fail or return an address that is not reachable from remote hosts; fall back to loopback in that case.
+    IPv6 is not supported, ipykernel does not turn it on for its sockets.
     """
     if g_bind_ip_override:
-        return g_bind_ip_override
+        try:
+            return socket.gethostbyname(g_bind_ip_override) # IPv4 only. "localhost" --> "127.0.0.1", an IPv4 address is returned as it is
+        except OSError:
+            community_base.log_print(f"g_bind_ip_override = {g_bind_ip_override!r} is not a valid IPv4 address; using 127.0.0.1", arg_type="ERROR")
+            return "127.0.0.1"
 
     if not g_bind_to_lan:
         return "127.0.0.1"
@@ -392,6 +408,46 @@ class MainThreadKernel(IPythonKernel):
                 if l_stream is not None and hasattr(l_stream, "set_parent"): # dict.get() can give None, mypy does not narrow that away with hasattr()
                     l_stream.set_parent(parent)
 
+    def _process_children(self) -> list[Any]:
+        """
+        ipykernel terminates everything this returns when a client asks for a shutdown. On Windows that is every child process of IDA,
+        e.g. the process you are debugging. They belong to IDA and not to the kernel, so leave them alone.
+        """
+        return []
+
+    def _input_request(self, prompt: str, ident: Any, parent: Any, password: bool = False) -> str:
+        """
+        Same as in ipykernel, but it does not wait forever: this runs on IDA's main thread, so IDA would hang if the client is gone.
+        Raises TimeoutError after g_input_timeout seconds or when "abort.ida" is in the clipboard.
+        """
+        _flush_quietly(sys.stdout)
+        _flush_quietly(sys.stderr)
+
+        while self.stdin_socket.poll(0):
+            self.stdin_socket.recv_multipart() # Old replies that nobody waited for
+
+        l_session: Any = self.session
+        l_session.send(self.stdin_socket, "input_request", {"prompt": prompt, "password": password}, parent, ident=ident)
+        l_deadline: float = time.monotonic() + g_input_timeout
+        while True:
+            community_base.log_print("Waiting for input from the client", False) # Checks for "abort.ida"
+            if g_input_timeout and time.monotonic() > l_deadline:
+                raise TimeoutError(f"HYPE: no answer to input() within {g_input_timeout} seconds, see g_input_timeout in hype.py")
+            if not self.stdin_socket.poll(100): # Milliseconds, short so Ctrl+C gets through
+                continue
+            try:
+                _, l_reply = l_session.recv(self.stdin_socket)
+            except Exception: # E.g. wrong signature, keep waiting for a valid reply
+                community_base.log_print(f"Ignored an invalid input reply\n{traceback.format_exc()}", arg_type="WARNING")
+                continue
+            if l_reply is not None:
+                break
+
+        l_value: str = l_reply["content"].get("value", "")
+        if l_value == "\x04": # Ctrl+D
+            raise EOFError
+        return l_value
+
     async def do_execute(
         self,
         code: str,
@@ -580,26 +636,58 @@ def _set_idapython_marker(arg_module: Any) -> None:
 
     arg_module.IDAPYTHON_VERSION = _G_IDAPYTHON_VERSION  # Restore the marker other tools rely on
 
-def _initialize_app(arg_app: IPKernelApp) -> None:
-    """ app.initialize(), keeping IDA's process-wide IO state intact when g_isolate_ida_io is set. """
+def _initialize_app(arg_app: IPKernelApp, arg_session_key: bytes) -> None:
+    """
+    app.initialize(), keeping IDA's process-wide IO state intact when g_isolate_ida_io is set.
+
+    initialize() runs on the kernel thread while IDA's main thread is busy with other things, so some of the steps are wrapped:
+    - init_connection_file() is the last step before the sockets are opened, so our key is set there. Else ipykernel's own key is used for the
+      first messages and written to the connection file.
+    - init_io() and init_kernel() replace sys.stdout, __main__ ... IDA's originals are put back at once and not when everything is done,
+      otherwise the output from other plugins would go to the kernel in the meantime.
+    - init_extensions() and init_code() run the user's code (~/.ipython/profile_default/startup), that must be on IDA's main thread.
+    """
     l_ida_io: dict[str, Any] = arg_app._hype_ida_io  # type: ignore[attr-defined]
+    l_init_connection_file: Callable[[], None] = arg_app.init_connection_file
+    l_init_io: Callable[[], None] = arg_app.init_io
+    l_init_kernel: Callable[[], None] = arg_app.init_kernel
+
+    def _init_connection_file() -> None:
+        l_init_connection_file()
+        arg_app.session.key = arg_session_key
+
+    def _init_io() -> None:
+        l_init_io()
+        if not g_isolate_ida_io: return
+        arg_app._hype_kernel_io = {"stdout": sys.stdout, "stderr": sys.stderr, "displayhook": sys.displayhook}  # type: ignore[attr-defined]
+        _apply_io(l_ida_io)  # excepthook included - IPKernelApp's crash handler writes to sys.__stderr__, which is None inside IDA
+
+    def _init_kernel() -> None:
+        l_init_kernel() # Creates the shell, that installs its own __main__
+        l_user_module: Any = getattr(getattr(arg_app.kernel, "shell", None), "user_module", None) or sys.modules.get("__main__")
+        _set_idapython_marker(l_user_module)
+        if not g_isolate_ida_io: return
+        arg_app._hype_kernel_io["__main__"] = l_user_module  # type: ignore[attr-defined]
+        _apply_io(l_ida_io)
+
+    def _on_main_thread(arg_step: Callable[[], None]) -> Callable[[], None]:
+        def _run_step() -> None:
+            with _kernel_io():
+                arg_step()
+        return lambda: run_on_main_thread(_run_step)
+
+    arg_app.init_connection_file = _init_connection_file  # type: ignore[method-assign]
+    arg_app.init_io = _init_io  # type: ignore[method-assign]
+    arg_app.init_kernel = _init_kernel  # type: ignore[method-assign]
+    arg_app.init_extensions = _on_main_thread(arg_app.init_extensions)  # type: ignore[method-assign]
+    arg_app.init_code = _on_main_thread(arg_app.init_code)  # type: ignore[method-assign]
     try:
         arg_app.initialize(argv=[])
     except BaseException:
         _apply_io(l_ida_io)  # init_io() may already have replaced sys.stdout/stderr with streams that are about to die
         raise
 
-    l_user_module: Any = getattr(getattr(arg_app, "shell", None), "user_module", None) or sys.modules.get("__main__")
-    _set_idapython_marker(l_user_module)
-
-    if g_isolate_ida_io:
-        arg_app._hype_kernel_io = {  # type: ignore[attr-defined]
-            "stdout": sys.stdout,
-            "stderr": sys.stderr,
-            "displayhook": sys.displayhook,
-            "__main__": l_user_module,
-        }
-        _apply_io(l_ida_io)  # excepthook included - IPKernelApp's crash handler writes to sys.__stderr__, which is None inside IDA
+    if g_isolate_ida_io: _apply_io(l_ida_io)
 
 def _reset_kernel_singletons(arg_app: Optional[IPKernelApp]) -> None:
     """
@@ -615,7 +703,11 @@ def _reset_kernel_singletons(arg_app: Optional[IPKernelApp]) -> None:
         finally:
             _apply_io(getattr(arg_app, "_hype_ida_io", None))  # close() -> reset_io() sets sys.stdout = sys.__stdout__, which is None inside IDA
 
-    for l_cls in (MainThreadKernel, ZMQInteractiveShell, IPKernelApp):
+    # The class of the running kernel and not MainThreadKernel: if hype.py has been reloaded they are two different classes, and
+    # clear_instance() only clears instances of its own class
+    l_kernel: Any = getattr(arg_app, "kernel", None)
+    l_kernel_class: Any = MainThreadKernel if l_kernel is None else type(l_kernel)
+    for l_cls in (l_kernel_class, ZMQInteractiveShell, IPKernelApp):
         try:
             l_cls.clear_instance()
         except Exception:
@@ -629,6 +721,27 @@ def _ensure_connection_file(arg_app: IPKernelApp) -> None:
             community_base.log_print(f"Re-wrote missing connection file {arg_app.abs_connection_file}", arg_type="INFO")
     except Exception:
         community_base.log_print(f"Could not re-write the connection file\n{traceback.format_exc()}", arg_type="ERROR")
+
+def _get_encryption_keys() -> dict[str, bytes]:
+    """
+    The keys for CurveZMQ, as arguments to IPKernelApp. The signature key only stops others from running code,
+    without encryption everyone who can reach the ports can still read all output.
+
+    Returns an empty dict (no encryption) on loopback, if it is turned off or if the installed ipykernel does not support it.
+    """
+    l_encrypt: bool = not _is_loopback(g_bind_ip) if g_use_encryption is None else g_use_encryption
+    if not l_encrypt:
+        if not _is_loopback(g_bind_ip):
+            community_base.log_print("g_use_encryption is False: everyone who can reach the kernel over the network can read all output", arg_type="WARNING")
+        return {}
+
+    if not zmq.has("curve") or not hasattr(IPKernelApp, "curve_secretkey"):
+        community_base.log_print("The installed ipykernel/pyzmq does not support encryption, all output can be read by everyone who can reach the kernel. Run: pip install --upgrade ipykernel jupyter_client pyzmq", arg_type="WARNING")
+        return {}
+
+    if not g_encryption_keys:
+        g_encryption_keys["curve_publickey"], g_encryption_keys["curve_secretkey"] = zmq.curve_keypair()
+    return g_encryption_keys
 
 def _run_kernel() -> None:
     global g_app, g_shell_port, g_iopub_port, g_stdin_port, g_hb_port, g_control_port
@@ -676,13 +789,15 @@ def _run_kernel() -> None:
                 control_port=g_control_port,
                 hb_port=g_hb_port,
                 kernel_class=MainThreadKernel,
+                ignore_cwd=True,  # Else '' is added to sys.path and a yara.py next to the IDB is imported instead of the real one
+                **_get_encryption_keys(),
             )
             l_app._hype_state = _STATE_STARTING  # type: ignore[attr-defined]
             l_app._hype_ida_io = _capture_io()  # type: ignore[attr-defined]
 
             try:
                 # community_base.log_print("calling app.initialize()", arg_type="DEBUG")
-                _initialize_app(l_app)
+                _initialize_app(l_app, g_session_key if l_use_auth else b"")
                 # community_base.log_print("app.initialize() returned OK", arg_type="DEBUG")
             except Exception as l_exc:
                 # Someone grabbed one of the ports between our probe and ipykernel's bind - try the next block.
@@ -695,7 +810,9 @@ def _run_kernel() -> None:
                 raise
             break
 
-        l_app.session.key = secrets.token_hex(32).encode() if l_use_auth else b""
+        if l_app.ip == "0.0.0.0":
+            l_app.ip = "127.0.0.1"  # The sockets are already bound. 0.0.0.0 is not an address that clients can connect to
+            community_base.log_print("The kernel listens on all addresses. The connection file says 127.0.0.1, change ip in your copy of it to connect from another host", arg_type="INFO")
         l_app.write_connection_file()  # persist the fixed ip/ports/key to disk
         atexit.register(_remove_file_quietly, l_app.abs_connection_file)
         community_base.log_print(f"Wrote connection file to {l_app.connection_file}", arg_type="DEBUG")
@@ -726,7 +843,7 @@ def _run_kernel() -> None:
 
         l_app._hype_state = _STATE_RUNNING  # type: ignore[attr-defined]
         l_app.start()  # blocks this thread; runs the kernel's own asyncio loop
-        community_base.log_print("app.start() returned - the kernel was shut down (e.g. by a client). It will be restarted when the next IDB is opened, or call hype_claude.start_kernel()", arg_type="WARNING")
+        community_base.log_print("app.start() returned - the kernel was shut down (e.g. by a client). It will be restarted when the next IDB is opened, or when you choose Edit --> Plugins --> HYPE", arg_type="WARNING")
 
     except BaseException:  # SystemExit too - ipykernel uses self.exit() for some startup errors
         community_base.log_print(f"kernel thread crashed\n{traceback.format_exc()}", arg_type="ERROR")
@@ -757,6 +874,8 @@ def start_kernel() -> None:
                 # A new IDB was opened in the same IDA process: the kernel keeps running, make sure clients can still find it.
                 _ensure_connection_file(l_app)
                 community_base.log_print(f'Kernel already running. Connect with: jupyter console --existing "{g_connection_file}"', arg_type="INFO")
+                # Run hyperc.py for the new IDB. From a thread, so it waits until IDA is done with opening the IDB (same as at the first start)
+                threading.Thread(target=run_on_main_thread, args=(hype_reload_rc_files,), name="ida-jupyter-rc", daemon=True).start()
             return
 
         community_base.log_print("start_kernel(): previous kernel has stopped - tearing it down and starting a new one", arg_type="INFO")
@@ -796,6 +915,10 @@ class hype_plugmod_t(community_base._ida_idaapi.plugmod_t):
     def run(self, arg_user_argument: int) -> int:
         del arg_user_argument
         l_app: Optional[IPKernelApp] = _get_app()
+        if l_app is None or getattr(l_app, "_hype_state", None) == _STATE_STOPPED:
+            community_base.log_print("The Jupyter Kernel is not running, starting it", arg_type="INFO")
+            start_kernel()
+            return 0
         l_file: Optional[str] = g_connection_file or (str(l_app.abs_connection_file) if l_app is not None else None)
         if l_file:
             community_base.log_print(f'The Jupyter Kernel is started when the plugin is loaded. Use jupyter console --existing "{l_file}" to connect.', arg_type="INFO")
